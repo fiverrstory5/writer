@@ -1312,6 +1312,8 @@ document.addEventListener('mousedown', (e) => {
 let readerSentences = [];
 let readerCurrentIndex = -1;
 let isReaderPlaying = false;
+let isReaderFinished = false;
+let hasReaderManualEdits = false;
 let currentSpeed = 1.45;
 let readerSessionId = 0;
 let hindiVoice = null;
@@ -1419,7 +1421,14 @@ function toggleCleanMode() {
     isCleanMode = !isCleanMode;
     updateCleanToggleUI();
 
+    if (hasReaderManualEdits) {
+        syncReaderSentencesFromDOM({ wrapBareNodes: true });
+    }
+
     if (rawOriginalText) {
+        if (hasReaderManualEdits) {
+            cleanedText = cleanTextForTTS(rawOriginalText);
+        }
         const activeText = isCleanMode ? (cleanedText || cleanTextForTTS(rawOriginalText)) : rawOriginalText;
         const bundles = processTextInto20WordBundles(activeText, 20);
         if (!bundles.length) return;
@@ -1434,6 +1443,7 @@ function toggleCleanMode() {
         }
 
         renderReaderSentences(bundles);
+        isReaderFinished = false;
 
         const targetIndex = Math.min(readerSentences.length - 1, Math.max(0, Math.round(currentRatio * (readerSentences.length - 1))));
         readerCurrentIndex = targetIndex;
@@ -1570,6 +1580,174 @@ function stopReaderTimer() {
     }
 }
 
+function getTextWithLineBreaks(node) {
+    if (!node) return '';
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = node.tagName;
+    if (tag === 'BR') return '\n';
+    let out = '';
+    const isBlock = /^(DIV|P|H[1-6]|LI|BLOCKQUOTE|PRE|SECTION|ARTICLE)$/.test(tag);
+    for (let i = 0; i < node.childNodes.length; i++) {
+        out += getTextWithLineBreaks(node.childNodes[i]);
+    }
+    if (isBlock && out && !out.endsWith('\n')) {
+        out += '\n';
+    }
+    return out;
+}
+
+function extractReaderElementText(el) {
+    if (!el) return '';
+    const raw = (typeof el.innerText === 'string' && el.offsetParent !== null)
+        ? el.innerText
+        : getTextWithLineBreaks(el);
+    return raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
+}
+
+function isReaderBlockNode(node) {
+    return node && node.nodeType === Node.ELEMENT_NODE &&
+        /^(DIV|P|H[1-6]|LI|BLOCKQUOTE|PRE|SECTION|ARTICLE)$/.test(node.tagName);
+}
+
+function flushInlineNodesIntoSentenceDiv(inlineNodes, beforeNode) {
+    if (!inlineNodes.length) return;
+    const hasText = inlineNodes.some(n => {
+        if (n.nodeType === Node.TEXT_NODE) {
+            return (n.nodeValue || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length > 0;
+        }
+        return extractReaderElementText(n).length > 0;
+    });
+    if (!hasText) {
+        inlineNodes.forEach(n => {
+            if (n.parentNode === readerEditor) readerEditor.removeChild(n);
+        });
+        return;
+    }
+    const div = document.createElement('div');
+    div.className = 'tts-sentence';
+    div.title = 'Double-click to start speaking from here';
+    readerEditor.insertBefore(div, beforeNode || null);
+    inlineNodes.forEach(n => div.appendChild(n));
+}
+
+function normalizeReaderDOM() {
+    const children = Array.from(readerEditor.childNodes);
+    let pendingInline = [];
+
+    for (let i = 0; i < children.length; i++) {
+        const node = children[i];
+        if (isReaderBlockNode(node)) {
+            if (pendingInline.length) {
+                flushInlineNodesIntoSentenceDiv(pendingInline, node);
+                pendingInline = [];
+            }
+            node.classList.add('tts-sentence');
+            if (!node.title) node.title = 'Double-click to start speaking from here';
+        } else if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'BR') {
+            if (pendingInline.length) {
+                flushInlineNodesIntoSentenceDiv(pendingInline, node);
+                pendingInline = [];
+            }
+            if (node.parentNode === readerEditor) readerEditor.removeChild(node);
+        } else {
+            pendingInline.push(node);
+        }
+    }
+
+    if (pendingInline.length) {
+        flushInlineNodesIntoSentenceDiv(pendingInline, null);
+    }
+}
+
+function syncReaderSentencesFromDOM({ wrapBareNodes = false } = {}) {
+    const prevActiveEl = (readerCurrentIndex >= 0 && readerSentences[readerCurrentIndex])
+        ? readerSentences[readerCurrentIndex].element
+        : null;
+    const prevIndex = readerCurrentIndex;
+
+    if (wrapBareNodes) {
+        normalizeReaderDOM();
+    }
+
+    const newSentences = [];
+    const childNodes = Array.from(readerEditor.childNodes);
+    let virtualInlineText = '';
+    let idxCounter = 0;
+
+    const pushVirtualInline = () => {
+        const cleanInline = virtualInlineText.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
+        if (cleanInline) {
+            newSentences.push({
+                id: idxCounter++,
+                text: cleanInline,
+                element: null,
+                startTime: 0,
+                duration: 0
+            });
+        }
+        virtualInlineText = '';
+    };
+
+    childNodes.forEach((node) => {
+        if (isReaderBlockNode(node)) {
+            pushVirtualInline();
+            node.classList.add('tts-sentence');
+            if (!node.title) node.title = 'Double-click to start speaking from here';
+            const text = extractReaderElementText(node);
+            if (text) {
+                const id = idxCounter++;
+                node.id = `reader-b-${id}`;
+                node.dataset.index = String(id);
+                newSentences.push({
+                    id,
+                    text,
+                    element: node,
+                    startTime: 0,
+                    duration: 0
+                });
+            } else {
+                node.classList.remove('active', 'played');
+                node.removeAttribute('id');
+                node.removeAttribute('data-index');
+            }
+        } else if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'BR') {
+            pushVirtualInline();
+        } else {
+            virtualInlineText += getTextWithLineBreaks(node);
+        }
+    });
+    pushVirtualInline();
+
+    readerSentences = newSentences;
+
+    if (readerSentences.length === 0) {
+        readerCurrentIndex = -1;
+        if (isReaderPlaying) stopReaderPlayback();
+    } else if (prevActiveEl) {
+        const foundIdx = readerSentences.findIndex(s => s.element === prevActiveEl);
+        if (foundIdx !== -1) {
+            readerCurrentIndex = foundIdx;
+        } else if (prevIndex >= 0) {
+            readerCurrentIndex = Math.max(0, Math.min(prevIndex, readerSentences.length - 1));
+        } else {
+            readerCurrentIndex = 0;
+        }
+    } else if (prevIndex < 0) {
+        readerCurrentIndex = 0;
+    } else {
+        readerCurrentIndex = Math.max(0, Math.min(prevIndex, readerSentences.length - 1));
+    }
+
+    if (hasReaderManualEdits) {
+        rawOriginalText = readerSentences.map(s => s.text).join('\n');
+        cleanedText = isCleanMode ? rawOriginalText : cleanTextForTTS(rawOriginalText);
+    }
+
+    calculateSentenceTimings();
+    updateReaderProgress();
+}
+
 function renderReaderSentences(bundleList) {
     readerEditor.innerHTML = '';
     readerSentences = [];
@@ -1578,13 +1756,9 @@ function renderReaderSentences(bundleList) {
         const div = document.createElement('div');
         div.className = 'tts-sentence';
         div.id = `reader-b-${b.id}`;
+        div.dataset.index = String(b.id);
         div.textContent = b.text;
         div.title = 'Double-click to start speaking from here';
-
-        div.addEventListener('dblclick', (e) => {
-            e.stopPropagation();
-            jumpAndPlayReader(b.id);
-        });
 
         readerEditor.appendChild(div);
         readerSentences.push({
@@ -1599,8 +1773,21 @@ function renderReaderSentences(bundleList) {
     calculateSentenceTimings();
 }
 
+// Delegated double-click handler so edited / split / newly added lines always jump accurately
+readerEditor.addEventListener('dblclick', (e) => {
+    const sentenceEl = e.target.closest('.tts-sentence');
+    if (!sentenceEl || !readerEditor.contains(sentenceEl)) return;
+    syncReaderSentencesFromDOM({ wrapBareNodes: true });
+    const idx = readerSentences.findIndex(s => s.element === sentenceEl);
+    if (idx !== -1) {
+        e.stopPropagation();
+        jumpAndPlayReader(idx);
+    }
+});
+
 function highlightReaderSentence(idx) {
     readerSentences.forEach((s, i) => {
+        if (!s.element) return;
         if (i === idx) {
             s.element.classList.add('active');
             s.element.classList.remove('played');
@@ -1655,7 +1842,7 @@ readerScrollContainer.addEventListener('touchmove', handleUserManualScroll, { pa
 readerScrollResumePill.addEventListener('click', () => {
     isAutoScrollEnabled = true;
     readerScrollResumePill.classList.remove('show');
-    if (readerCurrentIndex >= 0 && readerSentences[readerCurrentIndex]) {
+    if (readerCurrentIndex >= 0 && readerSentences[readerCurrentIndex] && readerSentences[readerCurrentIndex].element) {
         readerSentences[readerCurrentIndex].element.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
 });
@@ -1666,51 +1853,69 @@ function playReaderSentence(idx) {
         return;
     }
 
+    const cur = readerSentences[idx];
+    if (cur.element) {
+        cur.text = extractReaderElementText(cur.element);
+    }
+
+    const speakText = lowercaseAllCapsEnglishWords(
+        isCleanMode ? cleanTextForTTS(cur.text) : cur.text
+    ).trim();
+
+    if (!speakText) {
+        const nextIdx = idx + 1;
+        if (nextIdx < readerSentences.length) playReaderSentence(nextIdx);
+        else finishReaderPlayback();
+        return;
+    }
+
     window.speechSynthesis.cancel();
+    if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+
     readerCurrentIndex = idx;
     const currentSession = ++readerSessionId;
     isReaderPlaying = true;
+    isReaderFinished = false;
     btnPlayPause.textContent = '⏸';
     lblReaderStatus.textContent = "Playing";
     highlightReaderSentence(idx);
 
-    const cur = readerSentences[idx];
     currentElapsedSeconds = cur.startTime;
     sentenceStartTimestamp = Date.now();
     updateReaderProgress();
     startReaderTimer();
 
-    const utter = new SpeechSynthesisUtterance(cur.text);
+    const utter = new SpeechSynthesisUtterance(speakText);
     if (!hindiVoice) loadVoices();
     if (hindiVoice) utter.voice = hindiVoice;
     utter.rate = currentSpeed;
 
-    utter.onend = () => {
+    const spokenEl = cur.element;
+    const advanceToNext = () => {
         if (currentSession === readerSessionId && isReaderPlaying) {
-            const nextIdx = readerCurrentIndex + 1;
+            syncReaderSentencesFromDOM({ wrapBareNodes: false });
+            const currentPos = spokenEl ? readerSentences.findIndex(s => s.element === spokenEl) : readerCurrentIndex;
+            const nextIdx = currentPos !== -1 ? currentPos + 1 : readerCurrentIndex;
             if (nextIdx < readerSentences.length) playReaderSentence(nextIdx);
             else finishReaderPlayback();
         }
     };
 
-    utter.onerror = () => {
-        if (currentSession === readerSessionId && isReaderPlaying) {
-            const nextIdx = readerCurrentIndex + 1;
-            if (nextIdx < readerSentences.length) playReaderSentence(nextIdx);
-            else finishReaderPlayback();
-        }
-    };
+    utter.onend = advanceToNext;
+    utter.onerror = advanceToNext;
 
     window.speechSynthesis.speak(utter);
 }
 
 function finishReaderPlayback() {
     isReaderPlaying = false;
+    isReaderFinished = true;
     stopReaderTimer();
     btnPlayPause.textContent = '▶';
     window.speechSynthesis.cancel();
     lblReaderStatus.textContent = "Finished";
     readerSentences.forEach(s => {
+        if (!s.element) return;
         s.element.classList.remove('active');
         s.element.classList.add('played');
     });
@@ -1723,15 +1928,21 @@ function finishReaderPlayback() {
 }
 
 function jumpAndPlayReader(idx) {
+    syncReaderSentencesFromDOM({ wrapBareNodes: true });
     if (idx < 0 || idx >= readerSentences.length) return;
     isAutoScrollEnabled = true;
+    isReaderFinished = false;
     readerScrollResumePill.classList.remove('show');
     window.speechSynthesis.cancel();
     playReaderSentence(idx);
 }
 
 function toggleReaderPlayPause() {
-    if (!readerSentences.length) return;
+    syncReaderSentencesFromDOM({ wrapBareNodes: true });
+    if (!readerSentences.length) {
+        stopReaderPlayback();
+        return;
+    }
     if (isReaderPlaying) {
         window.speechSynthesis.cancel();
         isReaderPlaying = false;
@@ -1739,13 +1950,16 @@ function toggleReaderPlayPause() {
         btnPlayPause.textContent = '▶';
         lblReaderStatus.textContent = "Paused";
     } else {
-        if (readerCurrentIndex === -1) readerCurrentIndex = 0;
+        if (isReaderFinished || readerCurrentIndex < 0 || readerCurrentIndex >= readerSentences.length) {
+            readerCurrentIndex = 0;
+        }
         playReaderSentence(readerCurrentIndex);
     }
 }
 
 function stopReaderPlayback() {
     isReaderPlaying = false;
+    isReaderFinished = false;
     stopReaderTimer();
     btnPlayPause.textContent = '▶';
     window.speechSynthesis.cancel();
@@ -1753,7 +1967,9 @@ function stopReaderPlayback() {
     currentElapsedSeconds = 0;
     updateReaderTimeDisplay();
     trackFill.style.width = "0%";
-    readerSentences.forEach(s => s.element.classList.remove('active'));
+    readerSentences.forEach(s => {
+        if (s.element) s.element.classList.remove('active', 'played');
+    });
 }
 
 /**
@@ -1769,6 +1985,8 @@ function handleReaderPastedText(rawText) {
     if (!rawText || !rawText.trim()) return;
 
     stopReaderPlayback();
+    hasReaderManualEdits = false;
+    isReaderFinished = false;
     rawOriginalText = lowercaseAllCapsEnglishWords(rawText.trim());
     cleanedText = cleanTextForTTS(rawOriginalText);
 
@@ -1790,17 +2008,24 @@ function handleReaderPastedText(rawText) {
 speedSlider.addEventListener('input', (e) => {
     currentSpeed = parseFloat(e.target.value);
     speedValue.textContent = currentSpeed.toFixed(2) + 'x';
-    if (readerSentences.length > 0) calculateSentenceTimings();
+    syncReaderSentencesFromDOM({ wrapBareNodes: false });
     if (isReaderPlaying && readerCurrentIndex >= 0) playReaderSentence(readerCurrentIndex);
 });
 
 // Controls
 btnPlayPause.addEventListener('click', toggleReaderPlayPause);
-btnPrev.addEventListener('click', () => { if (readerCurrentIndex > 0) jumpAndPlayReader(readerCurrentIndex - 1); });
-btnNext.addEventListener('click', () => { if (readerCurrentIndex < readerSentences.length - 1) jumpAndPlayReader(readerCurrentIndex + 1); });
+btnPrev.addEventListener('click', () => {
+    syncReaderSentencesFromDOM({ wrapBareNodes: true });
+    if (readerCurrentIndex > 0) jumpAndPlayReader(readerCurrentIndex - 1);
+});
+btnNext.addEventListener('click', () => {
+    syncReaderSentencesFromDOM({ wrapBareNodes: true });
+    if (readerCurrentIndex < readerSentences.length - 1) jumpAndPlayReader(readerCurrentIndex + 1);
+});
 
 btnReaderClear.addEventListener('click', () => {
     stopReaderPlayback();
+    hasReaderManualEdits = false;
     readerEditor.innerHTML = '';
     readerSentences = [];
     rawOriginalText = '';
@@ -1817,6 +2042,7 @@ btnReaderClear.addEventListener('click', () => {
 });
 
 trackBar.addEventListener('click', (e) => {
+    syncReaderSentencesFromDOM({ wrapBareNodes: true });
     if (!readerSentences.length || totalDurationSeconds <= 0) return;
     const rect = trackBar.getBoundingClientRect();
     const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
@@ -1840,10 +2066,94 @@ btnReaderPaste.addEventListener('click', async () => {
     }
 });
 
+function isReaderEmptyOrAllSelected() {
+    const fullText = extractReaderElementText(readerEditor);
+    if (!fullText) return true;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+    const range = sel.getRangeAt(0);
+    if (!readerEditor.contains(range.commonAncestorContainer)) return false;
+    const selectedClean = sel.toString().replace(/[\u200B-\u200D\uFEFF\s]/g, '');
+    const fullClean = fullText.replace(/[\u200B-\u200D\uFEFF\s]/g, '');
+    return selectedClean.length > 0 && selectedClean.length >= fullClean.length;
+}
+
 readerEditor.addEventListener('paste', (e) => {
     e.preventDefault();
     const text = (e.clipboardData || window.clipboardData).getData('text');
-    if (text && text.trim()) handleReaderPastedText(text);
+    if (!text || !text.trim()) return;
+
+    if (isReaderEmptyOrAllSelected()) {
+        handleReaderPastedText(text);
+        return;
+    }
+
+    // In-place edit paste: insert snippet into existing text without wiping other lines
+    const sel = window.getSelection();
+    const range = (sel && sel.rangeCount) ? sel.getRangeAt(0) : null;
+    const preparedText = isCleanMode ? (cleanTextForTTS(text) || text.trim()) : text;
+    const finalText = formatPastedTextWithSmartSpaces(preparedText, range, readerEditor);
+
+    if (!document.execCommand('insertText', false, finalText) && range) {
+        range.deleteContents();
+        const textNode = document.createTextNode(finalText);
+        range.insertNode(textNode);
+        range.setStartAfter(textNode);
+        range.setEndAfter(textNode);
+        sel.removeAllRanges();
+        sel.addRange(range);
+    }
+
+    hasReaderManualEdits = true;
+    if (isReaderFinished) {
+        isReaderFinished = false;
+        readerCurrentIndex = 0;
+        currentElapsedSeconds = 0;
+        trackFill.style.width = "0%";
+        lblReaderStatus.textContent = "Ready";
+        readerEditor.querySelectorAll('.tts-sentence').forEach(el => el.classList.remove('active', 'played'));
+    }
+    syncReaderSentencesFromDOM({ wrapBareNodes: false });
+    showToast('Pasted');
+});
+
+// Live DOM Sync whenever the user edits, deletes, or types inside Reader
+readerEditor.addEventListener('input', () => {
+    hasReaderManualEdits = true;
+
+    if (isReaderFinished) {
+        isReaderFinished = false;
+        readerCurrentIndex = 0;
+        currentElapsedSeconds = 0;
+        trackFill.style.width = "0%";
+        lblReaderStatus.textContent = "Ready";
+        readerEditor.querySelectorAll('.tts-sentence').forEach(el => el.classList.remove('active', 'played'));
+    }
+
+    const fullPlain = extractReaderElementText(readerEditor);
+    if (!fullPlain) {
+        if (isReaderPlaying) stopReaderPlayback();
+        readerEditor.innerHTML = '';
+        readerSentences = [];
+        rawOriginalText = '';
+        cleanedText = '';
+        readerCurrentIndex = -1;
+        totalDurationSeconds = 0;
+        currentElapsedSeconds = 0;
+        updateReaderProgress();
+        lblCounter.textContent = "Line 0 / 0";
+        lblTime.textContent = "00:00 / 00:00";
+        lblReaderStatus.textContent = "Ready";
+        return;
+    }
+
+    syncReaderSentencesFromDOM({ wrapBareNodes: false });
+});
+
+readerEditor.addEventListener('blur', () => {
+    if (extractReaderElementText(readerEditor)) {
+        syncReaderSentencesFromDOM({ wrapBareNodes: true });
+    }
 });
 
 // --------------------------------------------------------------------------
